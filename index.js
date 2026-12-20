@@ -359,4 +359,21 @@ client.on('channelDelete', (channel) => {
   formSent.delete(channel.id);
 });
 
+async function sendHeartbeat() {
+  if (!process.env.HEARTBEAT_URL) return;
+  if (!client.isReady()) return;
+
+  try {
+    const res = await fetch(process.env.HEARTBEAT_URL);
+    if (!res.ok) console.error(`WARNING: Heartbeat ping failed with status ${res.status}`);
+  } catch (error) {
+    console.error('WARNING: Heartbeat ping failed:', error.message);
+  }
+}
+
+client.once('clientReady', () => {
+  sendHeartbeat();
+  setInterval(sendHeartbeat, 60 * 1000);
+});
+
 client.login(process.env.TOKEN);
