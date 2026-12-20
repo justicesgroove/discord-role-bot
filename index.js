@@ -5,6 +5,7 @@ const {
   GatewayIntentBits,
   SlashCommandBuilder,
   PermissionFlagsBits,
+  ChannelType,
   REST,
   Routes,
 } = require('discord.js');
@@ -26,6 +27,72 @@ if (fs.existsSync(CONFIG_FILE)) {
 
 function saveConfig() {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(watchedChannels, null, 2));
+}
+
+const HR_FILE = './hr.json';
+let hrCategories = {};
+if (fs.existsSync(HR_FILE)) {
+  hrCategories = JSON.parse(fs.readFileSync(HR_FILE, 'utf8'));
+}
+
+function saveHr() {
+  fs.writeFileSync(HR_FILE, JSON.stringify(hrCategories, null, 2));
+}
+
+const applicationFormat = [
+  'Go ahead and fill this out:',
+  '',
+  '**Roblox Username:**',
+  '**Discord Username:**',
+  '**Experience (or resume link):**',
+  '**What position are you interested in?**',
+  '**Why are you interested in this position?**',
+  '**Why should we choose you over other applicants?**',
+  '**Notes/Concerns/Questions:**',
+].join('\n');
+
+const formSent = new Set();
+
+function wantsToApply(text) {
+  const msg = text.toLowerCase();
+
+  if (/\b(not|don'?t|dont|won'?t|isn'?t|never)\b[^.!?]{0,20}\b(apply|applying|application)\b/.test(msg)) {
+    return false;
+  }
+
+  if (/\b(status|update|accepted|denied|results?|already)\b/.test(msg) && /\bappl/.test(msg)) {
+    return false;
+  }
+
+  return (
+    /\b(apply|applying|application|applicant)\b/.test(msg) ||
+    /\binterested in (a|an|the|any)?\s*(position|job|role|spot)\b/.test(msg) ||
+    /\b(are you|you guys|y'?all) hiring\b/.test(msg) ||
+    /\b(want|wanna|want to|like to) (work here|work for you|join the team|join staff|be staff)\b/.test(msg)
+  );
+}
+
+async function handleHrTicket(message) {
+  const categoryId = hrCategories[message.guild.id];
+  if (!categoryId || message.channel.parentId !== categoryId) return;
+  if (formSent.has(message.channel.id)) return;
+  if (message.member && message.member.permissions.has(PermissionFlagsBits.ManageMessages)) return;
+  if (!wantsToApply(message.content)) return;
+
+  formSent.add(message.channel.id);
+
+  try {
+    const recent = await message.channel.messages.fetch({ limit: 50 });
+    const alreadyPosted = recent.some(
+      (m) => m.author.id === client.user.id && m.content.includes('**Roblox Username:**')
+    );
+    if (!alreadyPosted) {
+      await message.channel.send(applicationFormat);
+    }
+  } catch (error) {
+    formSent.delete(message.channel.id);
+    console.error(`WARNING: Failed to send application format in ${message.channel.name}:`, error);
+  }
 }
 
 const commands = [
@@ -56,6 +123,18 @@ const commands = [
         .setRequired(true)
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles),
+
+  new SlashCommandBuilder()
+    .setName('hrtickets')
+    .setDescription('Post the application format in HR tickets when someone wants to apply')
+    .addChannelOption((option) =>
+      option
+        .setName('category')
+        .setDescription('The category HR tickets open in (leave empty to turn this off)')
+        .addChannelTypes(ChannelType.GuildCategory)
+        .setRequired(false)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 ].map((command) => command.toJSON());
 
 client.once('clientReady', async () => {
@@ -112,10 +191,33 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
   }
+
+  if (interaction.commandName === 'hrtickets') {
+    const category = interaction.options.getChannel('category');
+
+    if (!category) {
+      delete hrCategories[interaction.guild.id];
+      saveHr();
+      return interaction.reply({
+        content: 'Turned off the application format for HR tickets.',
+        ephemeral: true,
+      });
+    }
+
+    hrCategories[interaction.guild.id] = category.id;
+    saveHr();
+
+    await interaction.reply({
+      content: `Done. When someone says they want to apply in a ticket under **${category.name}**, I'll send the application format.`,
+      ephemeral: true,
+    });
+  }
 });
 
 client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
+
+  await handleHrTicket(message);
 
   const roleId = watchedChannels[message.channel.id];
   if (!roleId) return;
@@ -128,6 +230,10 @@ client.on('messageCreate', async (message) => {
   } catch (error) {
     console.error(`WARNING: Failed to assign role in ${message.channel.name}:`, error);
   }
+});
+
+client.on('channelDelete', (channel) => {
+  formSent.delete(channel.id);
 });
 
 client.login(process.env.TOKEN);
