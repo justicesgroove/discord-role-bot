@@ -6,6 +6,7 @@ const {
   SlashCommandBuilder,
   PermissionFlagsBits,
   ChannelType,
+  EmbedBuilder,
   REST,
   Routes,
 } = require('discord.js');
@@ -39,17 +40,28 @@ function saveHr() {
   fs.writeFileSync(HR_FILE, JSON.stringify(hrCategories, null, 2));
 }
 
-const applicationFormat = [
-  'Go ahead and fill this out:',
-  '',
-  '**Roblox Username:**',
-  '**Discord Username:**',
-  '**Experience (or resume link):**',
-  '**What position are you interested in?**',
-  '**Why are you interested in this position?**',
-  '**Why should we choose you over other applicants?**',
-  '**Notes/Concerns/Questions:**',
+const APPLICATION_TITLE = 'Staff Application';
+
+const applicationFields = [
+  'Roblox Username:',
+  'Discord Username:',
+  'Experience (or resume link):',
+  'What position are you interested in?',
+  'Why are you interested in this position?',
+  'Why should we choose you over other applicants?',
+  'Notes/Concerns/Questions:',
 ].join('\n');
+
+function applicationEmbed() {
+  return new EmbedBuilder()
+    .setColor(0x5fb65a)
+    .setTitle(APPLICATION_TITLE)
+    .setDescription(
+      'Thanks for your interest in joining the **RoShacks** team! Copy the format below, fill it out, and send it back in this ticket.\n\n' +
+        '```\n' + applicationFields + '\n```\n' +
+        "Applications that don't follow the format may be denied. Once you've sent it, a member of our **Human Resources** team will review it and get back to you as soon as possible."
+    );
+}
 
 const formSent = new Set();
 
@@ -76,18 +88,33 @@ async function handleHrTicket(message) {
   const categoryId = hrCategories[message.guild.id];
   if (!categoryId || message.channel.parentId !== categoryId) return;
   if (formSent.has(message.channel.id)) return;
-  if (message.member && message.member.permissions.has(PermissionFlagsBits.ManageMessages)) return;
   if (!wantsToApply(message.content)) return;
 
   formSent.add(message.channel.id);
 
   try {
     const recent = await message.channel.messages.fetch({ limit: 50 });
+
+    const welcome = [...recent.values()]
+      .reverse()
+      .find((m) => m.author.bot && m.author.id !== client.user.id && m.mentions.users.size > 0);
+    const opener = welcome ? welcome.mentions.users.first() : null;
+
+    if (opener) {
+      if (message.author.id !== opener.id) {
+        formSent.delete(message.channel.id);
+        return;
+      }
+    } else if (message.member && message.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
+      formSent.delete(message.channel.id);
+      return;
+    }
+
     const alreadyPosted = recent.some(
-      (m) => m.author.id === client.user.id && m.content.includes('**Roblox Username:**')
+      (m) => m.author.id === client.user.id && m.embeds.some((e) => e.title === APPLICATION_TITLE)
     );
     if (!alreadyPosted) {
-      await message.channel.send(applicationFormat);
+      await message.reply({ embeds: [applicationEmbed()] });
     }
   } catch (error) {
     formSent.delete(message.channel.id);
