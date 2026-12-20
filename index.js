@@ -162,7 +162,63 @@ const commands = [
         .setRequired(false)
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+  new SlashCommandBuilder()
+    .setName('send')
+    .setDescription('Send a message made in the embed builder or Discohook')
+    .addChannelOption((option) =>
+      option
+        .setName('channel')
+        .setDescription('Where to send it')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+        .setRequired(true)
+    )
+    .addStringOption((option) =>
+      option
+        .setName('json')
+        .setDescription('The JSON from the embed builder or Discohook')
+        .setRequired(false)
+    )
+    .addAttachmentOption((option) =>
+      option
+        .setName('file')
+        .setDescription('A .json file instead, for long messages')
+        .setRequired(false)
+    )
+    .addStringOption((option) =>
+      option
+        .setName('edit')
+        .setDescription('Link or ID of one of my messages to edit instead of sending a new one')
+        .setRequired(false)
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 ].map((command) => command.toJSON());
+
+function parseMessageJson(raw) {
+  let data = JSON.parse(raw);
+
+  if (data && Array.isArray(data.messages)) data = data.messages[0];
+  if (Array.isArray(data)) data = data[0];
+  if (data && data.data) data = data.data;
+
+  if (!data || typeof data !== 'object') {
+    throw new Error("That doesn't look like a message.");
+  }
+
+  const payload = {};
+  if (typeof data.content === 'string' && data.content.trim()) {
+    payload.content = data.content;
+  }
+  if (Array.isArray(data.embeds) && data.embeds.length) {
+    payload.embeds = data.embeds.slice(0, 10);
+  }
+
+  if (!payload.content && !payload.embeds) {
+    throw new Error('The message is empty. Add some text or an embed first.');
+  }
+
+  return payload;
+}
 
 client.once('clientReady', async () => {
   console.log(`Logged in as ${client.user.tag}!`);
@@ -238,6 +294,46 @@ client.on('interactionCreate', async (interaction) => {
       content: `Done. When someone says they want to apply in a ticket under **${category.name}**, I'll send the application format.`,
       ephemeral: true,
     });
+  }
+
+  if (interaction.commandName === 'send') {
+    const channel = interaction.options.getChannel('channel');
+    const json = interaction.options.getString('json');
+    const file = interaction.options.getAttachment('file');
+    const edit = interaction.options.getString('edit');
+
+    await interaction.deferReply({ ephemeral: true });
+
+    try {
+      let raw = json;
+      if (file) {
+        const res = await fetch(file.url);
+        raw = await res.text();
+      }
+      if (!raw) {
+        return interaction.editReply('Paste the JSON into `json` or upload it as `file`.');
+      }
+
+      const payload = parseMessageJson(raw);
+      payload.allowedMentions = { parse: ['everyone', 'roles', 'users'] };
+
+      if (edit) {
+        const messageId = edit.trim().split('/').pop();
+        const existing = await channel.messages.fetch(messageId);
+        if (existing.author.id !== client.user.id) {
+          return interaction.editReply("I can only edit messages I sent.");
+        }
+        await existing.edit({ content: payload.content || null, embeds: payload.embeds || [] });
+        return interaction.editReply(`Edited ${existing.url}`);
+      }
+
+      const sent = await channel.send(payload);
+      await interaction.editReply(`Sent! ${sent.url}`);
+    } catch (error) {
+      console.error('WARNING: /send failed:', error);
+      const reason = error instanceof SyntaxError ? "That JSON isn't valid, try copying it again." : error.message;
+      await interaction.editReply(`Couldn't send that. ${reason}`);
+    }
   }
 });
 
