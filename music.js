@@ -16,13 +16,19 @@ const {
   VoiceConnectionStatus,
 } = require('@discordjs/voice');
 const ffmpeg = process.env.FFMPEG_PATH || require('ffmpeg-static');
+const ytdlp = process.env.YTDLP_PATH || 'yt-dlp';
 
-const AUDIUS = 'https://api.audius.co/v1';
-const APP_NAME = 'RoShacks';
 const GREEN = 0x5fb65a;
 const MAX_QUEUE = 50;
 const IDLE_MS = 5 * 60 * 1000;
 const EMPTY_MS = 60 * 1000;
+const YOUTUBE_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtu.be',
+]);
 
 const sessions = new Map();
 
@@ -42,21 +48,70 @@ function describe(track) {
   return `**${title}**${track.artist ? ` by ${escapeText(track.artist)}` : ''}${track.duration ? ` (${time(track.duration)})` : ''}`;
 }
 
-async function searchAudius(query) {
-  const res = await fetch(`${AUDIUS}/tracks/search?query=${encodeURIComponent(query)}&app_name=${APP_NAME}`, {
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!res.ok) throw new Error(`Audius returned ${res.status}`);
-  const { data } = await res.json();
-  const found = (data || []).find((t) => t.is_streamable !== false && !t.is_stream_gated && t.access?.stream !== false);
-  if (!found) return null;
+function isYouTubeUrl(input) {
+  try {
+    const parsed = new URL(input);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && YOUTUBE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 
+function runYtDlpJson(args, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(ytdlp, args);
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error('yt-dlp timed out'));
+    }, timeoutMs);
+
+    proc.stdout.on('data', (chunk) => { stdout += chunk; });
+    proc.stderr.on('data', (chunk) => { stderr += chunk; });
+    proc.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        return reject(new Error(stderr.trim() || `yt-dlp exited with code ${code}`));
+      }
+      try {
+        resolve(JSON.parse(stdout));
+      } catch (error) {
+        reject(new Error(`Invalid JSON from yt-dlp: ${error.message}`));
+      }
+    });
+  });
+}
+
+async function searchYouTube(query) {
+  const trimmed = query.trim();
+  const isUrl = isYouTubeUrl(trimmed);
+  const target = isUrl ? trimmed : `ytsearch1:${trimmed}`;
+
+  const data = await runYtDlpJson([
+    '--dump-single-json',
+    '--no-playlist',
+    '--no-warnings',
+    '--skip-download',
+    '--',
+    target,
+  ]);
+
+  const found = Array.isArray(data.entries) ? data.entries.find(Boolean) : data;
+  if (!found || !found.id) return null;
+
+  const watchUrl = found.webpage_url || `https://www.youtube.com/watch?v=${encodeURIComponent(found.id)}`;
   return {
-    title: found.title,
-    artist: found.user?.name,
-    duration: found.duration,
-    link: found.permalink ? encodeURI(`https://audius.co${found.permalink}`).replace(/\)/g, '%29') : null,
-    url: `${AUDIUS}/tracks/${encodeURIComponent(found.id)}/stream?app_name=${APP_NAME}`,
+    title: found.title || 'Untitled',
+    artist: found.channel || found.uploader || null,
+    duration: found.duration || null,
+    link: watchUrl.replace(/\)/g, '%29'),
+    url: watchUrl,
+    youtube: true,
   };
 }
 
@@ -64,40 +119,74 @@ function openStream(track) {
   const output = new PassThrough();
   const abort = new AbortController();
   let child = null;
+  let downloader = null;
   let tempFile = null;
-
-  async function start() {
-    const res = await fetch(track.url, { signal: abort.signal });
-    if (!res.ok) throw new Error(`Download failed with status ${res.status}`);
-    const body = Readable.fromWeb(res.body);
-
-    if (track.upload) {
-      tempFile = path.join(os.tmpdir(), `roshacks-${randomUUID()}`);
-      await pipeline(body, fs.createWriteStream(tempFile), { signal: abort.signal });
-    }
-
-    child = spawn(ffmpeg, [
-      '-hide_banner', '-loglevel', 'error',
-      '-protocol_whitelist', 'file,pipe',
-      '-format_whitelist', 'mp3,ogg,wav,flac,mov,matroska,aac',
-      '-i', tempFile || 'pipe:0',
-      '-vn', '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '96k', '-f', 'ogg', 'pipe:1',
-    ]);
-    child.stderr.on('data', (data) => console.error('WARNING: ffmpeg:', data.toString().trim()));
-    child.on('error', (error) => {
-      console.error('WARNING: Could not start ffmpeg:', error.message);
-      output.end();
-    });
-    child.on('close', cleanUp);
-    child.stdin.on('error', () => {});
-    child.stdout.pipe(output);
-
-    if (tempFile) child.stdin.end();
-    else await pipeline(body, child.stdin, { signal: abort.signal });
-  }
 
   function cleanUp() {
     if (tempFile) fs.rm(tempFile, { force: true }, () => {});
+  }
+
+  async function start() {
+    if (track.upload) {
+      const res = await fetch(track.url, { signal: abort.signal });
+      if (!res.ok) throw new Error(`Download failed with status ${res.status}`);
+      const body = Readable.fromWeb(res.body);
+
+      tempFile = path.join(os.tmpdir(), `roshacks-${randomUUID()}`);
+      await pipeline(body, fs.createWriteStream(tempFile), { signal: abort.signal });
+
+      child = spawn(ffmpeg, [
+        '-hide_banner', '-loglevel', 'error',
+        '-protocol_whitelist', 'file,pipe',
+        '-format_whitelist', 'mp3,ogg,wav,flac,mov,matroska,aac',
+        '-i', tempFile,
+        '-vn', '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '96k', '-f', 'ogg', 'pipe:1',
+      ]);
+      child.stderr.on('data', (data) => console.error('WARNING: ffmpeg:', data.toString().trim()));
+      child.on('error', (error) => {
+        console.error('WARNING: Could not start ffmpeg:', error.message);
+        output.end();
+      });
+      child.on('close', cleanUp);
+      child.stdin.on('error', () => {});
+      child.stdout.pipe(output);
+      child.stdin.end();
+      return;
+    }
+
+    downloader = spawn(ytdlp, [
+      '-f', 'bestaudio/best',
+      '-o', '-',
+      '--no-playlist',
+      '--no-warnings',
+      '--quiet',
+      '--',
+      track.url,
+    ]);
+    child = spawn(ffmpeg, [
+      '-hide_banner', '-loglevel', 'error',
+      '-i', 'pipe:0',
+      '-vn', '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '96k', '-f', 'ogg', 'pipe:1',
+    ]);
+
+    downloader.stderr.on('data', (data) => console.error('WARNING: yt-dlp:', data.toString().trim()));
+    child.stderr.on('data', (data) => console.error('WARNING: ffmpeg:', data.toString().trim()));
+
+    downloader.on('error', (error) => {
+      console.error('WARNING: Could not start yt-dlp:', error.message);
+      child.kill('SIGKILL');
+      output.end();
+    });
+    child.on('error', (error) => {
+      console.error('WARNING: Could not start ffmpeg:', error.message);
+      downloader.kill('SIGKILL');
+      output.end();
+    });
+    downloader.stdout.on('error', () => {});
+    child.stdin.on('error', () => {});
+
+    downloader.stdout.pipe(child.stdin);
+    child.stdout.pipe(output);
   }
 
   start().catch((error) => {
@@ -111,6 +200,7 @@ function openStream(track) {
     output,
     kill() {
       abort.abort();
+      if (downloader) downloader.kill('SIGKILL');
       if (child) child.kill('SIGKILL');
       output.destroy();
     },
@@ -207,7 +297,7 @@ const simple = (name, description) =>
 const commands = [
   simple('play', 'Play a song in your voice channel')
     .addStringOption((option) =>
-      option.setName('song').setDescription('Song or artist to search for on Audius').setMaxLength(200).setRequired(false)
+      option.setName('song').setDescription('YouTube URL or song name to search for').setMaxLength(200).setRequired(false)
     )
     .addAttachmentOption((option) =>
       option.setName('file').setDescription('Or upload an audio file').setRequired(false)
@@ -226,7 +316,7 @@ async function play(interaction, channel) {
   const { guild } = interaction;
 
   if (!song && !file) {
-    return interaction.reply({ content: 'Type a `song` to search for, or upload a `file`.', ephemeral: true });
+    return interaction.reply({ content: 'Type a `song` name or YouTube URL, or upload a `file`.', ephemeral: true });
   }
   if (file && !/^audio\//.test(file.contentType || '')) {
     return interaction.reply({ content: "That isn't an audio file. MP3, OGG, WAV, FLAC and M4A all work.", ephemeral: true });
@@ -244,13 +334,15 @@ async function play(interaction, channel) {
 
   let track;
   try {
-    track = file ? { title: file.title || file.name, url: file.url, duration: file.duration, upload: true } : await searchAudius(song);
+    track = file
+      ? { title: file.title || file.name, url: file.url, duration: file.duration, upload: true }
+      : await searchYouTube(song);
   } catch (error) {
-    console.error('WARNING: Song search failed:', error.message);
-    return interaction.editReply("The song search isn't responding. Try again in a minute.");
+    console.error('WARNING: Song lookup failed:', error.message);
+    return interaction.editReply("YouTube lookup failed. Try again in a minute.");
   }
   if (!track) {
-    return interaction.editReply("I couldn't find that on Audius. Try another name, or upload the song as a `file`.");
+    return interaction.editReply("I couldn't find that on YouTube. Try another name/URL, or upload the song as a `file`.");
   }
 
   const session = sessions.get(guild.id) || createSession(interaction, channel);
@@ -342,4 +434,4 @@ function handleVoiceState(before, after) {
   }
 }
 
-module.exports = { commands, handleCommand, handleVoiceState, openStream, searchAudius, describe };
+module.exports = { commands, handleCommand, handleVoiceState, openStream, searchYouTube, describe };
