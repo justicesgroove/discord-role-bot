@@ -10,6 +10,8 @@ const {
   REST,
   Routes,
 } = require('discord.js');
+const counting = require('./counting');
+const music = require('./music');
 
 const client = new Client({
   intents: [
@@ -17,6 +19,7 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildVoiceStates,
   ],
 });
 
@@ -192,7 +195,9 @@ const commands = [
         .setRequired(false)
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-].map((command) => command.toJSON());
+]
+  .map((command) => command.toJSON())
+  .concat(counting.commands, music.commands);
 
 function parseMessageJson(raw) {
   let data = JSON.parse(raw);
@@ -236,6 +241,19 @@ client.once('clientReady', async () => {
 
 client.on('interactionCreate', async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
+
+  for (const feature of [counting, music]) {
+    if (!feature.commands.some((command) => command.name === interaction.commandName)) continue;
+    try {
+      await feature.handleCommand(interaction);
+    } catch (error) {
+      console.error(`WARNING: /${interaction.commandName} failed:`, error);
+      const content = 'Something went wrong. Try again in a minute.';
+      const reply = interaction.deferred ? interaction.editReply(content) : interaction.reply({ content, ephemeral: true });
+      await reply.catch(() => {});
+    }
+    return;
+  }
 
   if (interaction.commandName === 'enable') {
     const channel = interaction.options.getChannel('channel');
@@ -340,6 +358,8 @@ client.on('interactionCreate', async (interaction) => {
 client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
 
+  counting.handleMessage(message).catch((error) => console.error('WARNING: Counting failed:', error));
+
   await handleHrTicket(message);
 
   const roleId = watchedChannels[message.channel.id];
@@ -354,6 +374,10 @@ client.on('messageCreate', async (message) => {
     console.error(`WARNING: Failed to assign role in ${message.channel.name}:`, error);
   }
 });
+
+client.on('messageDelete', (message) => counting.handleDelete(message));
+
+client.on('voiceStateUpdate', music.handleVoiceState);
 
 client.on('channelDelete', (channel) => {
   formSent.delete(channel.id);
@@ -372,6 +396,7 @@ async function sendHeartbeat() {
 }
 
 client.once('clientReady', () => {
+  counting.catchUp(client);
   sendHeartbeat();
   setInterval(sendHeartbeat, 60 * 1000);
 });
