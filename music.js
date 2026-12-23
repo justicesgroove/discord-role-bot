@@ -24,6 +24,8 @@ const {
 
 const ffmpeg = process.env.FFMPEG_PATH || require('ffmpeg-static');
 const ytdlp = process.env.YTDLP_PATH || path.join(__dirname, 'yt-dlp');
+const cookiesFile = process.env.YTDLP_COOKIES || path.join(__dirname, 'cookies.txt');
+const cookieArgs = () => (fs.existsSync(cookiesFile) ? ['--cookies', cookiesFile] : []);
 const YTDLP_DOWNLOAD_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
 
 const GREEN = 0x5fb65a;
@@ -123,6 +125,7 @@ async function searchYouTube(query) {
   const target = isUrl ? trimmed : `ytsearch1:${trimmed}`;
 
   const data = await runYtDlpJson([
+    ...cookieArgs(),
     '--dump-single-json',
     '--no-playlist',
     '--no-warnings',
@@ -186,6 +189,7 @@ function openStream(track) {
 
     await ensureYtDlp();
     downloader = spawn(ytdlp, [
+      ...cookieArgs(),
       '-f', 'bestaudio/best',
       '-o', '-',
       '--no-playlist',
