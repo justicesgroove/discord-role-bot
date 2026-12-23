@@ -5,7 +5,13 @@ const { randomUUID } = require('crypto');
 const { spawn } = require('child_process');
 const { PassThrough, Readable } = require('stream');
 const { pipeline } = require('stream/promises');
-const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, InteractionContextType } = require('discord.js');
+const {
+  SlashCommandBuilder,
+  PermissionFlagsBits,
+  EmbedBuilder,
+  InteractionContextType,
+  MessageFlags,
+} = require('discord.js');
 const {
   joinVoiceChannel,
   createAudioPlayer,
@@ -15,8 +21,10 @@ const {
   AudioPlayerStatus,
   VoiceConnectionStatus,
 } = require('@discordjs/voice');
+
 const ffmpeg = process.env.FFMPEG_PATH || require('ffmpeg-static');
-const ytdlp = process.env.YTDLP_PATH || 'yt-dlp';
+const ytdlp = process.env.YTDLP_PATH || path.join(__dirname, 'yt-dlp');
+const YTDLP_DOWNLOAD_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
 
 const GREEN = 0x5fb65a;
 const MAX_QUEUE = 50;
@@ -31,6 +39,7 @@ const YOUTUBE_HOSTS = new Set([
 ]);
 
 const sessions = new Map();
+let ytdlpReady = null;
 
 const escapeText = (text) => String(text).replace(/([\\*_~`|[\]()>#])/g, '\\$1').slice(0, 200);
 
@@ -46,6 +55,26 @@ function time(seconds) {
 function describe(track) {
   const title = track.link ? `[${escapeText(track.title)}](${track.link})` : escapeText(track.title);
   return `**${title}**${track.artist ? ` by ${escapeText(track.artist)}` : ''}${track.duration ? ` (${time(track.duration)})` : ''}`;
+}
+
+function ensureYtDlp() {
+  if (fs.existsSync(ytdlp)) return Promise.resolve();
+  if (ytdlpReady) return ytdlpReady;
+
+  ytdlpReady = (async () => {
+    console.log(`Downloading yt-dlp to ${ytdlp}...`);
+    fs.mkdirSync(path.dirname(ytdlp), { recursive: true });
+    const res = await fetch(YTDLP_DOWNLOAD_URL);
+    if (!res.ok) throw new Error(`Failed to download yt-dlp: HTTP ${res.status}`);
+    const buffer = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(ytdlp, buffer, { mode: 0o755 });
+    console.log('yt-dlp downloaded successfully.');
+  })().catch((error) => {
+    ytdlpReady = null;
+    throw error;
+  });
+
+  return ytdlpReady;
 }
 
 function isYouTubeUrl(input) {
@@ -88,6 +117,7 @@ function runYtDlpJson(args, timeoutMs = 15000) {
 }
 
 async function searchYouTube(query) {
+  await ensureYtDlp();
   const trimmed = query.trim();
   const isUrl = isYouTubeUrl(trimmed);
   const target = isUrl ? trimmed : `ytsearch1:${trimmed}`;
@@ -154,6 +184,7 @@ function openStream(track) {
       return;
     }
 
+    await ensureYtDlp();
     downloader = spawn(ytdlp, [
       '-f', 'bestaudio/best',
       '-o', '-',
@@ -316,10 +347,10 @@ async function play(interaction, channel) {
   const { guild } = interaction;
 
   if (!song && !file) {
-    return interaction.reply({ content: 'Type a `song` name or YouTube URL, or upload a `file`.', ephemeral: true });
+    return interaction.reply({ content: 'Type a `song` name or YouTube URL, or upload a `file`.', flags: MessageFlags.Ephemeral });
   }
   if (file && !/^audio\//.test(file.contentType || '')) {
-    return interaction.reply({ content: "That isn't an audio file. MP3, OGG, WAV, FLAC and M4A all work.", ephemeral: true });
+    return interaction.reply({ content: "That isn't an audio file. MP3, OGG, WAV, FLAC and M4A all work.", flags: MessageFlags.Ephemeral });
   }
   const missing = channel.permissionsFor(guild.members.me).missing([
     PermissionFlagsBits.ViewChannel,
@@ -327,7 +358,7 @@ async function play(interaction, channel) {
     PermissionFlagsBits.Speak,
   ]);
   if (missing.length) {
-    return interaction.reply({ content: `I'm missing permissions in ${channel}: ${missing.join(', ')}`, ephemeral: true });
+    return interaction.reply({ content: `I'm missing permissions in ${channel}: ${missing.join(', ')}`, flags: MessageFlags.Ephemeral });
   }
 
   await interaction.deferReply();
@@ -339,7 +370,7 @@ async function play(interaction, channel) {
       : await searchYouTube(song);
   } catch (error) {
     console.error('WARNING: Song lookup failed:', error.message);
-    return interaction.editReply("YouTube lookup failed. Try again in a minute.");
+    return interaction.editReply('YouTube lookup failed. Try again in a minute.');
   }
   if (!track) {
     return interaction.editReply("I couldn't find that on YouTube. Try another name/URL, or upload the song as a `file`.");
@@ -370,7 +401,7 @@ async function handleCommand(interaction) {
   const session = sessions.get(guild.id);
 
   if (commandName === 'queue') {
-    if (!session || !session.current) return interaction.reply({ content: 'Nothing is playing.', ephemeral: true });
+    if (!session || !session.current) return interaction.reply({ content: 'Nothing is playing.', flags: MessageFlags.Ephemeral });
     const upcoming = session.queue.slice(0, 10).map((t, i) => `${i + 1}. ${describe(t)}`);
     if (session.queue.length > 10) upcoming.push(`and ${session.queue.length - 10} more`);
     const embed = new EmbedBuilder()
@@ -381,21 +412,21 @@ async function handleCommand(interaction) {
   }
 
   const channel = member.voice.channel;
-  if (!channel) return interaction.reply({ content: 'Join a voice channel first.', ephemeral: true });
+  if (!channel) return interaction.reply({ content: 'Join a voice channel first.', flags: MessageFlags.Ephemeral });
   if (session && session.connection.joinConfig.channelId !== channel.id) {
-    return interaction.reply({ content: `I'm already in <#${session.connection.joinConfig.channelId}>. Join me there.`, ephemeral: true });
+    return interaction.reply({ content: `I'm already in <#${session.connection.joinConfig.channelId}>. Join me there.`, flags: MessageFlags.Ephemeral });
   }
 
   if (commandName === 'play') return play(interaction, channel);
 
-  if (!session) return interaction.reply({ content: "I'm not in a voice channel.", ephemeral: true });
+  if (!session) return interaction.reply({ content: "I'm not in a voice channel.", flags: MessageFlags.Ephemeral });
 
   if (commandName === 'disconnect') {
     leave(session);
     return interaction.reply('Left the voice channel.');
   }
 
-  if (!session.current) return interaction.reply({ content: 'Nothing is playing.', ephemeral: true });
+  if (!session.current) return interaction.reply({ content: 'Nothing is playing.', flags: MessageFlags.Ephemeral });
 
   if (commandName === 'skip') {
     const skipped = session.current;
